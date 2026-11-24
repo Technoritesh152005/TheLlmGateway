@@ -1,19 +1,22 @@
 package com.llmgateway.provider.openai;
 
+import com.llmgateway.provider.support.*;
 import com.llmgateway.provider.ChatCompletionRequest;
 import com.llmgateway.provider.ChatCompletionResponse;
 import com.llmgateway.provider.ProviderAdapter;
 import com.llmgateway.provider.ProviderException;
+import com.llmgateway.provider.support.ProviderMetrics;
 import io.netty.handler.timeout.ReadTimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Qualifier;
+
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.Locale;
@@ -72,6 +75,33 @@ public class OpenAiAdapter implements ProviderAdapter {
         return metrics.timed(PROVIDER, call);
     }
 
+    //this is a function for stream response from providers
+    @Override
+    public Flux<String> stream(ChatCompletionRequest request) {
+        if(!properties.isConfigured()){
+            return Flux.error(ProviderException.unavailable(PROVIDER,"Openai is not been configured"));
+        }
+        //we call a ssestream fxn where it takes webclient response entity or pipeline which helps to convert events in flux of strings
+        Flux<String> chunks =
+                SseStreams.dataChunks(
+                        client.post()
+                                .uri("/chat/completions")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .header(HttpHeaders.AUTHORIZATION, "Bearer "+properties.apikey())
+                                .accept(MediaType.TEXT_EVENT_STREAM)
+                                .bodyValue(request)
+                                .retrieve()
+                                .onStatus(HttpStatusCode::isError , this::toException)
+                        ,
+                        PROVIDER
+                        ,
+                        properties.responseTimeout()
+                );
+
+        return metrics.timedStream(PROVIDER,chunks);
+
+    }
+
     //reads openai http erros and maps this to providerexception types
     private Mono<? extends Throwable> toException(ClientResponse response){
     int status = response.statusCode().value();
@@ -93,11 +123,11 @@ public class OpenAiAdapter implements ProviderAdapter {
     //now handling non http errors
     private static ProviderException translate(Throwable error){
         //check whether timeout exception is wraped inside somewhere
-        if(hasCause(error, TimeoutException.class) || hasCause(error, ReadTimeoutException.class) ||){
+        if(hasCause(error, TimeoutException.class) || hasCause(error, ReadTimeoutException.class) ){
             return ProviderException.timeout(PROVIDER);
         }
         if(error instanceof WebClientRequestException){
-            return ProviderException.unavailable(PROVIDER,"Could not reach openai")
+            return ProviderException.unavailable(PROVIDER,"Could not reach openai");
         }
         log.warn("Unexpected OpenAI client error: {}", error.toString());
         return ProviderException.upstreamError(PROVIDER, "Unexpected response from OpenAI.");
