@@ -1,0 +1,137 @@
+spring:
+  application:
+    name: llm-gateway
+  config:
+    # Local dev: pick up the repo-root .env (run the app from the repo root).
+    import: "optional:file:.env[.properties]"
+  lifecycle:
+    # Let in-flight (possibly streaming) LLM requests finish before the process exits.
+    timeout-per-shutdown-phase: 30s
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/llm_gateway}
+    username: ${DB_USER:gateway_app}
+    # No default on purpose: the app must refuse to start without an explicit password.
+    password: ${DB_PASSWORD}
+    hikari:
+      pool-name: gateway-pool
+      # Also caps the dedicated JDBC scheduler (see BlockingJdbc).
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      minimum-idle: 2
+      connection-timeout: 3000
+      max-lifetime: 1800000
+      leak-detection-threshold: 20000
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # No default on purpose: same variable the docker-compose Redis container uses.
+      password: ${REDIS_PASSWORD}
+      # Short timeouts: Redis is an optimisation, a slow Redis must not slow requests down.
+      timeout: 250ms
+      connect-timeout: 500ms
+  flyway:
+    enabled: true
+    # Scanned recursively: one sub-folder per module (db/migration/admin, ...).
+    locations: classpath:db/migration
+
+logging:
+  pattern:
+    # Adds [rid=<request id>] to every log line (the value comes from the logging MDC).
+    level: "%5p [rid=%X{requestId:-}]"
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+management:
+  server:
+    # Operational endpoints live on their own port so they are never exposed via the public edge.
+    port: ${MANAGEMENT_PORT:8090}
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+admin:
+  # No default on purpose (see AdminProperties): generate one with `openssl rand -hex 32`.
+  api-token: ${ADMIN_API_TOKEN}
+  api-keys:
+    max-active-per-tenant: ${ADMIN_MAX_ACTIVE_KEYS_PER_TENANT:25}
+
+gateway:
+  api:
+    # Biggest request body accepted on /v1 (long chats are big). Protects memory.
+    max-request-size: ${GATEWAY_MAX_REQUEST_SIZE:4MB}
+  auth:
+    # Redis lifetime of a resolved key; also the worst-case revocation lag if an eviction races a
+    # concurrent cache fill (normal revocation is immediate, via eviction on commit).
+    cache-ttl: ${GATEWAY_AUTH_CACHE_TTL:60s}
+    # How long an unknown key hash is remembered, to absorb repeated bad keys.
+    negative-cache-ttl: ${GATEWAY_AUTH_NEGATIVE_CACHE_TTL:10s}
+
+provider:
+  openai:
+    base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+    # The gateway's OWN OpenAI key. Callers never see it. Empty = OpenAI models answer 503.
+    api-key: ${OPENAI_API_KEY:}
+    connect-timeout: 3s
+    # Max wait for a complete (non-streaming) answer.
+    response-timeout: ${OPENAI_RESPONSE_TIMEOUT:60s}
+    # Connection pool to OpenAI: connections are reused instead of re-opened for every request.
+    max-connections: ${OPENAI_MAX_CONNECTIONS:200}
+    pending-acquire-timeout: 5s
+  # Providers that speak the OpenAI chat format. Each has its own key and its own connection pool.
+  # A model goes to a provider by its natural name (see model-prefixes) or by the explicit form
+  # "<provider>/<model>", e.g. "groq/openai/gpt-oss-20b".
+  compatible:
+    groq:
+      base-url: https://api.groq.com/openai/v1
+      api-key: ${GROQ_API_KEY:}
+      model-prefixes: llama-
+    gemini:
+      base-url: https://generativelanguage.googleapis.com/v1beta/openai
+      api-key: ${GEMINI_API_KEY:}
+      model-prefixes: gemini-,gemma-
+    huggingface:
+      # No model-prefixes on purpose: Hugging Face model ids (org/name) overlap with other
+      # providers, so use the explicit form: "huggingface/<model>".
+      base-url: https://router.huggingface.co/v1
+      api-key: ${HF_TOKEN:}
+
+# ---------------------------------------------------------------------------------------------
+# Rate limiting: token buckets per API key and per tenant, plus a daily request quota per tenant.
+# A request must pass ALL of them. A bucket holds up to `burst` requests and refills at
+# requests-per-minute / 60 per second: short bursts are fine, the average is capped.
+# ---------------------------------------------------------------------------------------------
+ratelimit:
+  enabled: ${RATELIMIT_ENABLED:true}
+  # redis = counters shared by all instances (the real mode).
+  # memory = counters per instance: it BREAKS with 2+ instances, only for the demo (see README).
+  backend: ${RATELIMIT_BACKEND:redis}
+  # What to do when Redis is down: local (per-instance limits), open (allow all), closed (reject, 503).
+  fail-mode: ${RATELIMIT_FAIL_MODE:local}
+  redis-timeout: 100ms # longest wait for Redis
+  redis-cooldown: 5s # after a failure, skip Redis this long before trying again
+  tiers:
+    free:
+      key: { requests-per-minute: 20, burst: 5 }
+      tenant: { requests-per-minute: 30, burst: 10 }
+      daily-quota: 1000
+    pro:
+      key: { requests-per-minute: 300, burst: 50 }
+      tenant: { requests-per-minute: 600, burst: 100 }
+      daily-quota: 50000
+    enterprise:
+      # Overridable by environment variables, so load tests can raise them (see loadtest/README.md).
+      key: { requests-per-minute: "${RATELIMIT_ENTERPRISE_KEY_RPM:3000}", burst: "${RATELIMIT_ENTERPRISE_KEY_BURST:500}" }
+      tenant: { requests-per-minute: "${RATELIMIT_ENTERPRISE_TENANT_RPM:6000}", burst: "${RATELIMIT_ENTERPRISE_TENANT_BURST:1000}" }
+      daily-quota: ${RATELIMIT_ENTERPRISE_DAILY_QUOTA:0} # 0 = unlimited
+
