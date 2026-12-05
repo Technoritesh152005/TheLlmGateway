@@ -3,6 +3,7 @@ package com.llmgateway.provider;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Optional;
 
 @Component
 public class ProviderRegistry {
@@ -24,4 +25,8 @@ public class ProviderRegistry {
         throws ProviderException.modelNotFound(model);
     }
 
+    //find adapter through provider
+    public Optional<ProviderAdapter> byId(String provider){
+        return adapters.stream().filter(adapter ->adapter.providerId().equals(provider)).finf;
+    }
 }

@@ -135,3 +135,34 @@ ratelimit:
       tenant: { requests-per-minute: "${RATELIMIT_ENTERPRISE_TENANT_RPM:6000}", burst: "${RATELIMIT_ENTERPRISE_TENANT_BURST:1000}" }
       daily-quota: ${RATELIMIT_ENTERPRISE_DAILY_QUOTA:0} # 0 = unlimited
 
+
+
+routing:
+  max-attempts: 3 # at most this many providers per request
+  fallback-tiers: FREE,PRO,ENTERPRISE # plans that may be served by a fallback provider
+  resilience:
+    failure-rate-threshold: 50 # open the circuit when 50% of the recent calls failed...
+    sliding-window-size: 20 # ...looking at the last 20 calls
+    minimum-calls: 10 # ...but only after at least 10 calls
+    open-state-wait: 20s # stay open this long, then allow a few trial calls
+    half-open-calls: 3
+    max-concurrent-calls-per-provider: 200 # bulkhead
+  routes:
+    fast:
+      strategy: lowest-latency
+      targets:
+        - { target: "groq/llama-3.3-70b-versatile", cost-per-million-tokens: 0 }
+        - { target: "gemini/gemini-3.8-flash", cost-per-million-tokens: 0 }
+    cheap:
+      strategy: lowest-cost
+      targets:
+        - { target: "groq/llama-3.3-70b-versatile", cost-per-million-tokens: 0 }
+        - { target: "gemini/gemini-3.8-flash", cost-per-million-tokens: 0 }
+        - { target: "openai/gpt-4o-mini", cost-per-million-tokens: 0.4 }
+    auto:
+      strategy: priority
+      targets:
+        - { target: "groq/llama-3.3-70b-versatile" }
+        - { target: "gemini/gemini-3.8-flash" }
+        - { target: "openai/gpt-4o-mini" }
+
