@@ -38,6 +38,17 @@ public record CompatibleProvidersProperties (
         public String toString(){
         return "Settings[baseUrl=" + baseUrl + ", apiKey=***]";
     }
+
+        public List<String> apiKeys() {
+            if (!isConfigured()) {
+                return List.of();
+            }
+            return java.util.Arrays.stream(apiKey.split(",")).map(String::strip).filter(k -> !k.isEmpty()).toList();
+        }
+
+
     }
+
+
 
 }

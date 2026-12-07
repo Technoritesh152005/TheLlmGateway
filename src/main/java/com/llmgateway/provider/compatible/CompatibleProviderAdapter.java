@@ -1,6 +1,8 @@
 package com.llmgateway.provider.compatible;
 
 import com.llmgateway.provider.*;
+import com.llmgateway.provider.support.ProviderMetrics;
+import com.llmgateway.provider.support.SseStreams;
 import io.netty.handler.timeout.ReadTimeoutException;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -13,6 +15,7 @@ import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.netty.resources.ConnectionProvider;
 
@@ -22,7 +25,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Logger;
 
-import static com.llmgateway.provider.openai.OpenAiAdapter.hasCause;
+
 
 //it gives adapter my boy
 public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBean {
@@ -33,6 +36,7 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
     private final String providerId;
     private final CompatibleProvidersProperties.Settings settings;
     private final WebClient client;
+    private final keyPool keyPool;
     private final ConnectionProvider pool;
     private final ProviderMetrics metrics;
     private final String namespace ; //like "groq/
@@ -42,6 +46,7 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
         this.settings = settings;
         this.client = client;
         this.pool = pool;
+        this.keyPool = new keyPool(settings.apiKeys(), System::nanoTime, java.time.Duration.ofSeconds(30));;
         this.metrics = metrics;
         this.namespace = providerId+"/";
     }
@@ -68,11 +73,11 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
         if(!settings.isConfigured()){
             return Mono.error(ProviderException.unavailable(providerId,"The provider is not been configured"));
         }
-
-        client
+        String key = keyPool.next();
+        Mono<ChatCompletionResponse> call = client
                 .post()
                 .uri("/chat/completions")
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + settings.apiKey())
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + key)
                 .contentType(MediaType.APPLICATION_JSON)
                 //we just adjust or modify ur request. why? check it in upstreamreq fxn
                 .bodyValue(upstreamRequest(request))
@@ -81,12 +86,36 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
                 //if status code is of error call this function
                 .onStatus(
                         status -> status.isError(),
-                        response -> this.toException(response)
+                        response -> this.toException(response,key)
                 )
                 .bodyToMono(ChatCompletionResponse.class)
                 .timeout(settings.responseTimeout())
-                .onErrorMap(error->!(error instanceof ProviderException), this::translate)
+                .onErrorMap(error->!(error instanceof ProviderException), this::translate);
+    return metrics.timed(providerId,call);
+    }
 
+    @Override
+    public Flux<String> stream(ChatCompletionRequest request) {
+        if(!settings.isConfigured()){
+            return Flux.error(ProviderException.unavailable(providerId,providerId+" is not configured for streaming"));
+        }
+
+        String key = keyPool.next();
+        Flux<String> chunks = SseStreams.dataChunks(
+                client.post()
+                        .uri("/chat/completions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer "+key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .retrieve()
+                //this returns a response object or dead pipeline of this fluc
+                        .onStatus(HttpStatusCode::isError, response -> toException(response,key))
+                ,
+                providerId,
+                settings.responseTimeout()
+        ).onErrorMap(error -> !(error instanceof ProviderException), this::translate);
+
+        return metrics.timedStream(providerId,chunks);
     }
 
     private ChatCompletionRequest upstreamRequest(ChatCompletionRequest request) {
@@ -124,8 +153,11 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
         }
     }
     //this takes http error codes and call respective provider exceptiion types
-    private Mono<? extends Throwable> toException(ClientResponse response){
+    private Mono<? extends Throwable> toException(ClientResponse response, String key ){
         int status = response.statusCode().value();
+        if(status == 429 || status == 401 || status == 403){
+            keyPool.rest(key);
+        }
         return
                 response.bodyToMono(String.class)
                         .onErrorResume(ignored->Mono.just(""))
