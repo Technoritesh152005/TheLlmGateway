@@ -200,6 +200,6 @@ public class CompatibleProviderAdapter implements ProviderAdapter , DisposableBe
         return false;
     }
 
-    /** Spring calls this on shutdown: close this provider's connection pool. */
+
     
 }

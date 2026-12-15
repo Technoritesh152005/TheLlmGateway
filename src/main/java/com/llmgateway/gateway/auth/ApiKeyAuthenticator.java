@@ -49,6 +49,7 @@ class ApiKeyAuthenticator {
             return Mono.just(AuthResult.invalidKey());
         }
         String keyHash = ApiKeyFormat.sha256Hex(token);
+        //checks cache first
         return resolve(keyHash)
                 .map(found -> evaluate(found, clock.instant()))
                 .onErrorResume(
