@@ -1,0 +1,20 @@
+Redis Rate Limiter – Important Notes
+1. Three separate counters: We maintain an API-key token bucket, a shared tenant token bucket, and a daily quota counter.
+
+2. Token refill: Tokens refill based on elapsed time and the configured refill rate, up to the bucket's maximum capacity.
+
+3. Token consumption: A request consumes one token from both API-key and tenant buckets only if all limits allow it.
+
+4. Rejected requests: No tokens or quota are consumed when a request is rejected.
+
+5. Atomic execution: Lua ensures concurrent gateway instances cannot consume the same available tokens.
+
+6. Bucket expiry: Inactive API-key and tenant buckets expire after enough time to refill completely, plus a safety margin. A missing bucket starts full.
+
+7. Daily quota reset: Each day gets a new quota counter using a date-based Redis key. No manual midnight reset is needed.
+
+8. Quota cleanup: Old daily counters expire automatically after the reset time plus one hour.
+
+9. Redis Cluster: All three keys for a tenant use the same hash tag so they reside in the same cluster slot.
+
+10. Final decision: A request is allowed only when the API-key bucket, tenant bucket, and daily quota all have capacity.

@@ -1,76 +1,117 @@
 package com.llmgateway.gateway.auth;
 
 import com.llmgateway.admin.ApiKeyIdentity;
-import com.llmgateway.shared.ApiKeyFormat;
-import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
-import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
-import org.w3c.dom.css.Counter;
-import reactor.core.publisher.Mono;
-import reactor.netty.resources.ConnectionProvider;
-
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Duration;
 import java.util.Optional;
-import java.util.logging.Logger;
+import java.util.concurrent.ThreadLocalRandom;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.stereotype.Component;
+import reactor.core.publisher.Mono;
 
+/**
+ * Redis cache-aside for key lookups, shared by every gateway instance.
+ *
+ * <p>The cache is purely an optimisation, so it FAILS OPEN: any Redis error is logged, counted and
+ * treated as a miss (reads) or ignored (writes). Redis being down makes authentication slower
+ * (every request hits Postgres), never wrong or unavailable.
+ */
 @Component
-public class AuthCache {
+class AuthCache {
 
     private static final Logger log = LoggerFactory.getLogger(AuthCache.class);
     private static final String KEY_PREFIX = "gw:auth:v1:";
 
-    //the below is a way that lets java application communicate with redis async using strings
     private final ReactiveStringRedisTemplate redis;
     private final GatewayAuthProperties properties;
-    //helpd monitor metrics when scope gets over
     private final Counter hits;
-    private final Counter misses;
     private final Counter negativeHits;
+    private final Counter misses;
     private final Counter errors;
 
-    AuthCache(ReactiveStringRedisTemplate redis , GateayAuthProperties properties,
-              MeterRegistry registry
-              ){
-
+    AuthCache(
+            ReactiveStringRedisTemplate redis, GatewayAuthProperties properties, MeterRegistry registry) {
         this.redis = redis;
         this.properties = properties;
         this.hits = counter(registry, "hit");
-        this.negativeHits = counter(registry , "negative_hit");
+        this.negativeHits = counter(registry, "negative_hit");
         this.misses = counter(registry, "miss");
-        this.errors = counter(registry,"error");
+        this.errors = counter(registry, "error");
     }
 
-    Mono<Optional<ApiKeyFormat>> get(String keyHash){
-        //check in hash whether this hashkey exist in redis. if found return the string
-        return redis.opsForValue().get(KEY_PREFIX+keyHash)
+    /**
+     * @return empty Mono on a miss (or Redis trouble); otherwise the cached answer, where an empty
+     *     Optional means "this key hash is known not to exist"
+     */
+    Mono<Optional<ApiKeyIdentity>> get(String keyHash) {
+        return redis
+                .opsForValue()
+                .get(KEY_PREFIX + keyHash)
                 .flatMap(
                         raw -> {
-                            //take the raw data got ferom  redias and convert in java object
-                            //u could have used map but map return normal value where as flatMap can return reactive elements
-                            try{
+                            try {
                                 Optional<ApiKeyIdentity> decoded = CacheCodec.decode(raw);
-                                if(decoded.isPresent()){
-                                    hits.increment();
-                                }else negativeHits.increment();
+                                (decoded.isPresent() ? hits : negativeHits).increment();
                                 return Mono.just(decoded);
-                            }catch(IllegalArgumentException e){
-                            log.warn("Ignoring unreadable auth cache entry from redis or not able to decode cache raw data of gateway auth");
-                            return Mono.empty();
+                            } catch (IllegalArgumentException e) {
+                                log.warn("Ignoring unreadable auth cache entry");
+                                return Mono.empty();
                             }
-                        }
-                ).switchIfEmpty(
-                        Mono.defer(()->
-                        {
-                            misses.increment();
-                            return Mono.empty();
                         })
-                ).onErrorResume(
-                        e->{
+                .switchIfEmpty(
+                        Mono.defer(
+                                () -> {
+                                    misses.increment();
+                                    return Mono.empty();
+                                }))
+                .onErrorResume(
+                        e -> {
                             errors.increment();
                             log.warn("Auth cache read failed, falling back to database: {}", e.toString());
                             return Mono.empty();
-                        }
-                );
+                        });
     }
 
+    Mono<Void> put(String keyHash, Optional<ApiKeyIdentity> value) {
+        Duration ttl = jittered(value.isPresent() ? properties.cacheTtl() : properties.negativeCacheTtl());
+        return redis
+                .opsForValue()
+                .set(KEY_PREFIX + keyHash, CacheCodec.encode(value), ttl)
+                .onErrorResume(
 
+                        e -> {
+                            errors.increment();
+                            log.warn("Auth cache write failed: {}", e.toString());
+                            return Mono.empty();
+                        })
+                .then();
+    }
+
+    Mono<Void> evict(String keyHash) {
+        return redis
+                .delete(KEY_PREFIX + keyHash)
+                .onErrorResume(
+                        e -> {
+                            errors.increment();
+                            log.warn("Auth cache eviction failed (entry expires within the TTL): {}", e.toString());
+                            return Mono.empty();
+                        })
+                .then();
+    }
+
+    /** Up to +10% random extra, so keys cached together do not all expire in the same instant. */
+    private static Duration jittered(Duration ttl) {
+        long millis = ttl.toMillis();
+        return Duration.ofMillis(millis + ThreadLocalRandom.current().nextLong(millis / 10 + 1));
+    }
+
+    private static Counter counter(MeterRegistry registry, String result) {
+        return Counter.builder("gateway.auth.cache")
+                .description("Gateway API key cache lookups by outcome")
+                .tag("result", result)
+                .register(registry);
+    }
 }
